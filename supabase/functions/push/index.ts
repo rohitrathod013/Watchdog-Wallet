@@ -2,7 +2,7 @@
 //
 // Called two ways, both with the header  x-push-secret: <PUSH_WEBHOOK_SECRET>
 //   1. Database Webhooks (Supabase > Database > Webhooks), on INSERT into
-//      messages, connections, money_requests and transfers. The body is
+//      messages, connections, money_requests, transfers and calls. The body is
 //      { type: 'INSERT', table, record }; the right people get a notification.
 //   2. Once a day for bills: POST /functions/v1/push?task=bills (from pg_cron or
 //      any scheduler). Everyone with an unpaid bill due tomorrow gets a reminder.
@@ -38,7 +38,7 @@ const nameOf = async (id: string) => {
 }
 
 /** Send one notification to every device of these people; forget devices the browser says are gone. */
-async function notify(userIds: string[], note: { title: string; body: string; tag?: string; url?: string }) {
+async function notify(userIds: string[], note: { title: string; body: string; tag?: string; url?: string; ring?: boolean; ttl?: number }) {
   const ids = [...new Set(userIds.filter(Boolean))]
   if (!ids.length) return 0
   const all = await rest(`push_subscriptions?user_id=in.(${ids.join(',')})&select=endpoint,p256dh,auth,user_id,seen_at`)
@@ -49,7 +49,9 @@ async function notify(userIds: string[], note: { title: string; body: string; ta
   let sent = 0
   for (const s of subs) {
     try {
-      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify({ ...note, url: note.url ?? SITE }), { TTL: 60 * 60 * 12 })
+      const { ttl, ...payload } = note
+      // a call rings for under a minute: a ring delivered later than that is no use
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify({ ...payload, url: note.url ?? SITE }), { TTL: ttl ?? 60 * 60 * 12, urgency: note.ring ? 'high' : 'normal' })
       sent++
     } catch (err: any) {
       if (err?.statusCode === 404 || err?.statusCode === 410) await rest(`push_subscriptions?endpoint=eq.${encodeURIComponent(s.endpoint)}`, { method: 'DELETE' }).catch(() => null)
@@ -93,6 +95,17 @@ async function fromWebhook(table: string, r: any) {
       return notify([r.recipient], { ...msg, tag: `family-${r.sender}`, url: `${SITE}#/friends` })
     }
     if (r.kind === 'system') return 0
+    // a call that ended: only a missed one is worth a notification (it replaces the ringing one)
+    if (r.kind === 'call') {
+      const [kind, status] = String(r.body ?? '').split('|')
+      if (status !== 'missed' && status !== 'busy') return 0
+      return notify([r.recipient], {
+        title: kind === 'video' ? 'Missed video call' : 'Missed voice call',
+        body: `${await nameOf(r.sender)} called you`,
+        tag: `call-${r.sender}`,
+        url: `${SITE}#/friends`,
+      })
+    }
     const who = await nameOf(r.sender)
     if (r.group_id) {
       const members = await rest(`group_members?group_id=eq.${r.group_id}&select=user_id`)
@@ -108,6 +121,16 @@ async function fromWebhook(table: string, r: any) {
     return notify([r.addressee], { title: 'Friend request', body: `${await nameOf(r.requester)} wants to be friends on Watchdog Wallet`, tag: 'friends', url: `${SITE}#/friends` })
   if (table === 'money_requests' && !r.split_id)
     return notify([r.payer], { title: 'Money request', body: `${await nameOf(r.requester)} asked you for ${money(r.amount)}${r.note ? `: ${r.note}` : ''}`, url: `${SITE}#/friends` })
+  // a friend is calling: ring every device that isn't already showing the app
+  if (table === 'calls' && r.status === 'ringing')
+    return notify([r.callee], {
+      title: await nameOf(r.caller),
+      body: r.video ? 'Incoming video call. Tap to answer.' : 'Incoming voice call. Tap to answer.',
+      tag: `call-${r.caller}`,
+      url: `${SITE}#/friends`,
+      ring: true,
+      ttl: 45,
+    })
   if (table === 'transfers')
     return notify([r.recipient], { title: 'Money received', body: `${await nameOf(r.sender)} sent you ${money(r.amount)}${r.note ? `: ${r.note}` : ''}`, url: `${SITE}#/friends` })
   return 0

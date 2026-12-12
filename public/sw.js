@@ -124,6 +124,10 @@ self.addEventListener('push', (event) => {
       badge: new URL('icon-192.png', scope).href,
       tag: note.tag,
       data: { url: note.url || scope.href },
+      // a friend calling: stays up until answered or dismissed, buzzes like a ring, and a missed call replaces it
+      requireInteraction: Boolean(note.ring),
+      renotify: Boolean(note.ring && note.tag),
+      vibrate: note.ring ? [400, 200, 400, 200, 400] : undefined,
       })
     }),
   )

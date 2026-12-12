@@ -150,12 +150,18 @@ export async function watchSocial(onChange) {
 export const roomOf = (me, peer) => (peer.group ? `g-${peer.id}` : [me, peer.id].sort().join('-'))
 
 /**
- * "Typing…" in a chat: a Realtime broadcast, nothing is stored.
+ * "Typing…" in a chat: a Realtime broadcast, nothing is stored. The channel is
+ * private: only the two friends (or the group's members) can join it.
  * onTyping(fromId, typing). Returns { send(typing), stop() }.
  */
 export async function typingChannel(me, room, onTyping) {
   const supabase = await getSupabase()
-  const channel = supabase.channel(`ww-typing-${room}`, { config: { broadcast: { self: false } } })
+  try {
+    await supabase.realtime.setAuth()
+  } catch {
+    /* signed out or offline: no typing indicator */
+  }
+  const channel = supabase.channel(`typing:${room}`, { config: { private: true, broadcast: { self: false } } })
   channel.on('broadcast', { event: 'typing' }, ({ payload }) => {
     if (payload?.from && payload.from !== me) onTyping(payload.from, Boolean(payload.typing))
   })

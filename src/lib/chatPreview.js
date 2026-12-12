@@ -1,5 +1,6 @@
 /* One line about a chat's latest message, for chat lists (Friends page and the chat window on other pages). */
 import { mediaLabel, systemText } from './social'
+import { callLine } from './call'
 import { money } from './format'
 import { t } from './i18n'
 
@@ -8,6 +9,10 @@ export function preview(m, me, social) {
   const mine = m.sender === me
   const who = mine ? `${t('You')}: ` : m.group_id ? `${social.nameOf(m.sender).split(' ')[0]}: ` : ''
   if (m.kind === 'system') return systemText(m, me, social.nameOf)
+  if (m.kind === 'call') {
+    const line = callLine(m, me, social.nameOf)
+    return `${line.video ? '🎥' : '📞'} ${line.text}`
+  }
   if (m.kind === 'text') return `${who}${m.body}`
   if (m.kind === 'media') return `${who}${m.body || mediaLabel(m.media)}`
   if (m.group_id && m.kind === 'split') return `${who}${t('Split “{title}”', { title: m.body })}`

@@ -39,6 +39,7 @@ import { confirmCardPayment, takePaymentReturn } from './lib/payments'
 import { stashInvite } from './lib/social'
 import { removeAllMyMedia } from './lib/media'
 import { useSocial } from './lib/useSocial'
+import { useCall } from './lib/useCall'
 import { useMlFlags } from './lib/ml/useMl.js'
 import { useNetWorthSnapshot, usePushPresence, useReminderNudges, useRepeatingRunner, useWeeklyRecap } from './app/useBackgroundJobs'
 import { useMoreMoney } from './app/useMoreMoney'
@@ -82,6 +83,8 @@ const Wallet = lazy(load.wallet)
 const Budget = lazy(load.budget)
 // chats from any page (it brings the Friends chat with it, so it loads on its own)
 const MessengerDock = lazy(() => import('./components/MessengerDock'))
+// voice and video calls with friends, loaded when a call starts or rings
+const CallScreen = lazy(() => import('./components/CallScreen'))
 // the first-run tour, only for accounts that haven't finished it
 const Tour = lazy(() => import('./components/Tour'))
 const Friends = lazy(load.friends)
@@ -1110,6 +1113,9 @@ export default function App() {
     toast,
   })
 
+  // voice and video calls with friends (src/lib/useCall.js)
+  const call = useCall({ enabled: social.enabled && social.setup && social.ready, me: userId, nameOf: social.nameOf, toast })
+
   // payment links, family allowance and approvals, emailed receipts (src/app/useServerJobs.js)
   const server = useServerJobs({
     ready: accountsEnabled && !demo && Boolean(userId) && loadedFor === userId && !offlineSince,
@@ -1667,6 +1673,7 @@ export default function App() {
       sendLater,
       openModal,
       social,
+      call,
       offline: Boolean(offlineSince),
       server,
       ...more.ctx,
@@ -1775,6 +1782,7 @@ export default function App() {
       toast,
       openModal,
       social,
+      call,
     ],
   )
 
@@ -1965,6 +1973,11 @@ export default function App() {
         <div className="save-warn" role="status">
           {t('Changes aren’t saving right now. Check your connection.')}
         </div>
+      ) : null}
+      {call.phase !== 'idle' ? (
+        <Suspense fallback={null}>
+          <CallScreen />
+        </Suspense>
       ) : null}
       <Toasts items={toasts} onDismiss={dismiss} />
     </AppContext.Provider>

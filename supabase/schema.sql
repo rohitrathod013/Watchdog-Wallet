@@ -153,7 +153,7 @@ alter table public.splits add column if not exists group_id uuid references publ
 alter table public.messages add column if not exists media jsonb;
 alter table public.messages drop constraint if exists messages_kind_check;
 alter table public.messages add constraint messages_kind_check
-  check (kind in ('text', 'payment', 'request', 'split', 'media', 'system'));
+  check (kind in ('text', 'payment', 'request', 'split', 'media', 'system', 'call'));
 create index if not exists messages_sender on public.messages (sender, created_at desc);
 create index if not exists messages_recipient on public.messages (recipient, created_at desc);
 
@@ -1454,4 +1454,167 @@ begin
       execute format('alter publication supabase_realtime add table public.%I', t);
     end if;
   end loop;
+end $$;
+
+-- ==================================================================
+-- Voice and video calls between two friends (WebRTC).
+-- The call goes straight between the two devices (or through the
+-- Cloudflare TURN relay, see supabase/functions/turn, when a network
+-- blocks that) and none of it is stored. This table only keeps who
+-- called whom and when, so the other person can be rung and the chat
+-- can say "Missed call" or "Video call, 4 min".
+-- The two devices swap their connection details over a private Realtime
+-- channel, "call:<call id>", that only the caller and the callee can
+-- join while the call is ringing or on. The typing indicator uses
+-- private channels too: "typing:<friend id>-<friend id>" for two friends
+-- (the ids sorted) and "typing:g-<group id>" for a group's members.
+-- ==================================================================
+create table if not exists public.calls (
+  id          uuid primary key default gen_random_uuid(),
+  caller      uuid not null references auth.users (id) on delete cascade,
+  callee      uuid not null references auth.users (id) on delete cascade,
+  video       boolean not null default true,
+  status      text not null default 'ringing' check (status in ('ringing', 'active', 'ended', 'missed', 'declined', 'busy')),
+  created_at  timestamptz not null default now(),
+  answered_at timestamptz,
+  ended_at    timestamptz,
+  check (caller <> callee)
+);
+create index if not exists calls_caller on public.calls (caller, created_at desc);
+create index if not exists calls_callee on public.calls (callee, created_at desc);
+alter table public.calls enable row level security;
+drop policy if exists "see own calls" on public.calls;
+create policy "see own calls" on public.calls for select using (auth.uid() in (caller, callee));
+
+-- how a call ended, once: the row is closed and the chat gets a 'call' message
+-- (body "<video|voice>|<status>|<seconds talked>", sent by the caller).
+-- A call that was on becomes 'ended'; one still ringing takes p_status.
+create or replace function public.close_call(p_id uuid, p_status text)
+returns text language plpgsql security definer set search_path = '' as $$
+declare
+  c public.calls;
+  final text;
+  talked int := 0;
+begin
+  select * into c from public.calls where id = p_id for update;
+  if not found then return null; end if;
+  if c.status not in ('ringing', 'active') then return c.status; end if;
+  final := case when c.status = 'active' then 'ended' else p_status end;
+  if c.answered_at is not null then talked := greatest(0, extract(epoch from now() - c.answered_at)::int); end if;
+  update public.calls set status = final, ended_at = now() where id = p_id;
+  insert into public.messages (sender, recipient, kind, body, ref, read_at)
+  values (c.caller, c.callee, 'call', (case when c.video then 'video' else 'voice' end) || '|' || final || '|' || talked, c.id,
+          -- a call the callee missed counts as unread for them
+          case when final in ('missed', 'busy') then null else now() end);
+  return final;
+end;
+$$;
+revoke all on function public.close_call(uuid, text) from public, anon, authenticated;
+
+-- ring a friend; returns the new call's id
+create or replace function public.start_call(p_to uuid, p_video boolean default true)
+returns uuid language plpgsql security definer set search_path = '' as $$
+declare
+  me uuid := auth.uid();
+  old uuid;
+  cid uuid;
+begin
+  if me is null then raise exception 'Not signed in'; end if;
+  if p_to is null or p_to = me or not public.are_friends(me, p_to) then raise exception 'You can only call friends'; end if;
+  if (select count(*) from public.calls where caller = me and created_at > now() - interval '10 minutes') >= 10 then
+    raise exception 'Too many calls, try again in a few minutes';
+  end if;
+  -- one call at a time: anything of mine still ringing or on is over
+  for old in select id from public.calls where status in ('ringing', 'active') and me in (caller, callee) loop
+    perform public.close_call(old, 'missed');
+  end loop;
+  -- and a call to me that was left ringing (a closed tab) has been missed
+  for old in select id from public.calls where status = 'ringing' and callee = me and created_at < now() - interval '1 minute' loop
+    perform public.close_call(old, 'missed');
+  end loop;
+  insert into public.calls (caller, callee, video) values (me, p_to, coalesce(p_video, true)) returning id into cid;
+  return cid;
+end;
+$$;
+
+-- pick up: only the person rung, only while it's still ringing (a minute at most).
+-- False when it has already ended or another of their devices answered it.
+create or replace function public.answer_call(p_id uuid)
+returns boolean language plpgsql security definer set search_path = '' as $$
+begin
+  update public.calls set status = 'active', answered_at = now()
+   where id = p_id and callee = auth.uid() and status = 'ringing' and created_at > now() - interval '1 minute';
+  return found;
+end;
+$$;
+
+-- hang up, cancel, decline or say "busy" (p_reason: 'hangup' | 'declined' | 'busy');
+-- returns how it ended: 'ended' | 'missed' | 'declined' | 'busy'
+create or replace function public.end_call(p_id uuid, p_reason text default 'hangup')
+returns text language plpgsql security definer set search_path = '' as $$
+declare c public.calls;
+begin
+  select * into c from public.calls where id = p_id and auth.uid() in (caller, callee);
+  if not found then raise exception 'Call not found'; end if;
+  return public.close_call(
+    p_id,
+    case when auth.uid() = c.callee and p_reason in ('declined', 'busy') then p_reason else 'missed' end
+  );
+end;
+$$;
+
+-- who may join a private Realtime channel (see the top of this part)
+create or replace function public.can_use_channel(p_topic text)
+returns boolean language plpgsql stable security definer set search_path = '' as $$
+declare
+  me uuid := auth.uid();
+  id_ text := '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+  a uuid;
+  b uuid;
+begin
+  if me is null or p_topic is null then return false; end if;
+  if p_topic ~ ('^call:' || id_ || '$') then
+    return exists (
+      select 1 from public.calls c
+       where c.id = substr(p_topic, 6)::uuid and me in (c.caller, c.callee) and c.status in ('ringing', 'active')
+    );
+  end if;
+  if p_topic ~ ('^typing:g-' || id_ || '$') then
+    return public.is_member(substr(p_topic, 10)::uuid, me);
+  end if;
+  if p_topic ~ ('^typing:' || id_ || '-' || id_ || '$') then
+    a := substr(p_topic, 8, 36)::uuid;
+    b := substr(p_topic, 45, 36)::uuid;
+    return me in (a, b) and public.are_friends(a, b);
+  end if;
+  return false;
+end;
+$$;
+
+drop policy if exists "private channels: listen" on realtime.messages;
+create policy "private channels: listen" on realtime.messages
+  for select to authenticated
+  using (realtime.messages.extension in ('broadcast', 'presence') and public.can_use_channel(realtime.topic()));
+drop policy if exists "private channels: send" on realtime.messages;
+create policy "private channels: send" on realtime.messages
+  for insert to authenticated
+  with check (realtime.messages.extension in ('broadcast', 'presence') and public.can_use_channel(realtime.topic()));
+
+revoke all on function public.start_call(uuid, boolean) from public, anon;
+revoke all on function public.answer_call(uuid) from public, anon;
+revoke all on function public.end_call(uuid, text) from public, anon;
+revoke all on function public.can_use_channel(text) from public, anon;
+grant execute on function public.start_call(uuid, boolean) to authenticated;
+grant execute on function public.answer_call(uuid) to authenticated;
+grant execute on function public.end_call(uuid, text) to authenticated;
+grant execute on function public.can_use_channel(text) to authenticated;
+
+-- live updates: a call ringing, being answered and ending
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'calls'
+  ) then
+    alter publication supabase_realtime add table public.calls;
+  end if;
 end $$;

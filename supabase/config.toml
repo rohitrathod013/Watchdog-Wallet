@@ -30,3 +30,7 @@ verify_jwt = false
 # pg_cron calls it with STATEMENT_CRON_SECRET; "send me one now" checks the signed-in user itself.
 [functions.statement-email]
 verify_jwt = false
+
+# Call relay credentials: checks the signed-in user itself.
+[functions.turn]
+verify_jwt = false

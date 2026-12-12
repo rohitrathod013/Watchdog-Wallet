@@ -165,3 +165,7 @@ export async function setStatementPref(userId, enabled) {
 export const sendStatementNow = () => fn('statement-email', { action: 'test' })
 export const calendarToken = (reset = false) => rpc('my_calendar_token', { p_reset: reset })
 export const calendarFeedUrl = (token) => `${SUPABASE.url}/functions/v1/calendar?token=${token}`
+
+/* ---------------- calls: relay servers (supabase/functions/turn) ---------------- */
+/** STUN and TURN servers for one call: { iceServers, relay } (relay false: STUN only). */
+export const callServers = () => fn('turn', {})

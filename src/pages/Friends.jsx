@@ -10,6 +10,7 @@ import { PageHead, Stage } from '../components/ui'
 import { useApp } from '../lib/store'
 import { accountsEnabled } from '../lib/supabase'
 import { chatRows, emojiOnly, friendError, roomOf, systemText, typingChannel } from '../lib/social'
+import { callLine } from '../lib/call'
 import { canRecord, durationLabel, MAX_VOICE_SECONDS, prepareFile, removeMedia, sizeLabel, startRecording, uploadMedia } from '../lib/media'
 import { MediaBubble } from '../components/ChatMedia'
 import { MAX_GROUP } from '../lib/social'
@@ -1189,7 +1190,9 @@ function GroupInfo({ group, onClose, onLeft }) {
 export function Chat({ peer, onBack, docked = false, onClose }) {
   const friend = peer
   const isGroup = Boolean(peer.group)
-  const { social, openModal } = useApp()
+  const { social, openModal, call } = useApp()
+  const canCall = !isGroup && friend.status === 'friend' && call?.available
+  const inCall = call && call.phase !== 'idle' && call.phase !== 'ended'
   const [error, setError] = useState('')
   const [confirmRemove, setConfirmRemove] = useState(false)
   // messages on their way: shown straight away, replaced by the saved one
@@ -1218,7 +1221,7 @@ export function Chat({ peer, onBack, docked = false, onClose }) {
     : social.messages.filter((m) => !m.group_id && (m.sender === peer.id || m.recipient === peer.id))
   const all = [...thread, ...outbox]
   const rows = chatRows(all)
-  const lastMine = [...thread].reverse().find((m) => m.sender === social.me)
+  const lastMine = [...thread].reverse().find((m) => m.sender === social.me && m.kind !== 'call')
   const lastId = all[all.length - 1]?.id
   const lastFromThem = [...thread].reverse().find((m) => m.sender !== social.me && m.kind !== 'system')?.id ?? ''
   const theirLast = useRef(lastFromThem)
@@ -1441,6 +1444,30 @@ export function Chat({ peer, onBack, docked = false, onClose }) {
             </>
           ) : (
             <>
+              {canCall ? (
+                <>
+                  <button
+                    type="button"
+                    className="ch-act more"
+                    onClick={() => call.start(friend, false)}
+                    disabled={inCall}
+                    aria-label={t('Voice call {name}', { name: first })}
+                    title={t('Voice call')}
+                  >
+                    <Icon name="handset" size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ch-act more"
+                    onClick={() => call.start(friend, true)}
+                    disabled={inCall}
+                    aria-label={t('Video call {name}', { name: first })}
+                    title={t('Video call')}
+                  >
+                    <Icon name="video" size={18} />
+                  </button>
+                </>
+              ) : null}
               <button type="button" className="ch-act solid" onClick={() => openModal('friendPay', { friend })} title={t('Send money')}>
                 <Icon name="send" size={16} />
                 <span>{t('Send')}</span>
@@ -1516,6 +1543,23 @@ export function Chat({ peer, onBack, docked = false, onClose }) {
                   <span>{systemText(m, social.me, social.nameOf)}</span>
                 </div>
               )
+            if (m.kind === 'call') {
+              const line = callLine(m, social.me, social.nameOf)
+              return (
+                <div key={row.key} className={`call-msg ${line.missed ? 'missed' : ''}`}>
+                  <span>
+                    <Icon name={line.video ? 'video' : 'handset'} size={15} />
+                    {line.text}
+                    <time dateTime={m.created_at}>{clock(m.created_at)}</time>
+                    {canCall ? (
+                      <button type="button" onClick={() => call.start(friend, line.video)} disabled={inCall}>
+                        {t('Call back')}
+                      </button>
+                    ) : null}
+                  </span>
+                </div>
+              )
+            }
             const mine = m.sender === social.me
             const big = m.kind === 'text' && emojiOnly(m.body)
             const seenBy = isGroup && m.id === lastMine?.id ? peer.members.filter((x) => !x.me && x.last_read_at >= m.created_at).length : 0

@@ -93,6 +93,11 @@ On the Budget page, below the budgets:
   - scrolled up to read? A **new messages** button takes you back down.
 - Payments, requests and splits show as cards in the chat, with **Pay** and **Decline** right there. **Send**, **Request** and **Split** are also in the chat header and the **+** menu.
 - The chat is a fixed-height window that fits the screen: only the messages scroll. On phones it takes the whole screen.
+- **Voice and video calls** with a friend, from the phone and camera buttons in the chat header:
+  - your friend's app rings wherever they are in it, and their phone gets a notification if the app is closed (with push on). They can **Answer**, **Decline**, or answer a video call with **Voice only**;
+  - while talking: **mute**, **camera off**, **switch camera** (front and back on a phone) and **hang up**, with a call timer. A short drop (switching Wi-Fi) reconnects on its own;
+  - if you call someone who's already on a call, you're told they're busy;
+  - the chat keeps a line for each call: "Video call · 4:05", "Missed voice call" (in red, with **Call back**), "No answer" or "declined".
 - **Send money** to a friend: it leaves your balance and lands in theirs, and both of you see it in your transactions.
 - **Request money**: your friend gets a card in the chat and pays it in one tap, or declines.
 - **Split a bill** like dinner or rent: pick friends, include your own share or not, and each friend gets a request for an equal share (leftover cents go to you). Or split **by amount** or **by percent**, and whatever's left is your share. You can also add the full bill to your own spending.
@@ -202,7 +207,7 @@ English, Español, Français, Deutsch, العربية, Português and हिन�
 - Works on phones (tested down to 360px wide), tablets and desktops.
 - **Accessible**: checked with axe against WCAG 2.1 AA on every page, in light and dark: text contrast meets 4.5:1, every control has a name that matches what it shows, and motion respects the reduced-motion setting.
 - **Installable**: add it to your home screen (Chrome: the install icon in the address bar; iPhone: Share > Add to Home Screen) and it opens like an app, with its own icon. A service worker (`public/sw.js`) keeps the app's files, so it **opens without a connection**. Your account's data is never cached by the service worker; instead the app keeps a copy of it on the device after each load and save, and with no connection it opens that copy with a banner saying when it's from, read only until you're back online. Signing out, deactivating or deleting the account removes the copy.
-- **Push notifications** (Settings > Notifications when closed, per device): new messages, friend requests, money requests and payments received, and a reminder the day before a bill is due, even when the app is closed. Sent by the `push` Edge Function through standard Web Push; each device's push address is saved to the account and removed when push is switched off.
+- **Push notifications** (Settings > Notifications when closed, per device): new messages, friend requests, money requests and payments received, calls and missed calls, and a reminder the day before a bill is due, even when the app is closed. Sent by the `push` Edge Function through standard Web Push; each device's push address is saved to the account and removed when push is switched off.
 
 ## Tech stack
 
@@ -225,6 +230,18 @@ Accounts, the database, file storage, live updates and the server functions all 
 - Groups live in `groups` and `group_members`; only members can see a group, its messages and its files. The functions `create_group`, `add_group_members`, `remove_group_member`, `leave_group` and `rename_group` enforce the 25-person limit and the admin rules.
 - Deleting an account removes its profile, friendships, messages, requests, transfers and uploaded files.
 - The demo shows a "create an account" card on the Friends page, because friends need two real accounts.
+
+### Voice and video calls
+
+- Calls use WebRTC, built into the browser. Sound and video go straight between the two devices, encrypted, and are never stored or sent through Supabase.
+- Supabase keeps one row per call in `calls` (who rang whom, when, and how it ended), which only the two people can see. Calls are started, answered and ended only through SQL functions (`start_call`, `answer_call`, `end_call`), which check the two are friends, allow only the person rung to answer, and limit someone to 10 calls in 10 minutes. When a call ends, the chat gets one line saying how it went.
+- Before a call connects, the two devices exchange a few small messages (an offer, an answer and network routes) over a **private** Realtime channel, `call:<id>`. The rules on `realtime.messages` let only the caller and the person called join it, and only while the call is ringing or on. The typing indicator uses private channels too, so only the two friends (or the group's members) can see or send it.
+- Some networks (strict mobile carriers, offices) block direct connections. Then the call goes through Cloudflare's **TURN relay**, which passes the encrypted stream along without being able to read it. The `turn` Edge Function gives each signed-in user short-lived relay credentials, so the Cloudflare key never ships in the site. Without the key, calls fall back to STUN only, which works on most networks.
+- **Setting it up**:
+  1. Run the latest [`supabase/schema.sql`](supabase/schema.sql).
+  2. In Cloudflare, go to Realtime > TURN Server and create a key. In Supabase, add the key ID and secret under Edge Functions > Secrets as `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`.
+  3. Deploy [`supabase/functions/turn`](supabase/functions/turn/index.ts), redeploy `push`, and add a Database Webhook on **INSERT** into `calls` that calls the `push` function, set up like the existing ones.
+- Calls need HTTPS (or localhost) and a browser with camera and microphone access: current Chrome, Edge, Firefox and Safari, on desktop and phones.
 
 ### Security
 
